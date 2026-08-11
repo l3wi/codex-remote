@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly VERSION="0.1.0"
+readonly CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+readonly CODEX_BIN_PATH="${CODEX_BIN:-$(command -v codex 2>/dev/null || true)}"
+readonly CONTROL_DIR="${CODEX_HOME_DIR}/app-server-control"
+readonly CONTROL_SOCKET="${CONTROL_DIR}/app-server-control.sock"
+
+die() { printf 'codex-remote: error: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+need_codex() {
+  [[ -n "$CODEX_BIN_PATH" && -x "$CODEX_BIN_PATH" ]] || die "Codex executable not found. Set CODEX_BIN=/path/to/codex or install Codex first."
+}
+run_codex() { need_codex; "$CODEX_BIN_PATH" "$@"; }
+
+auth_check() {
+  local output
+  if ! output="$(run_codex login status 2>&1)"; then
+    printf '%s\n' "$output"
+    return 1
+  fi
+  printf '%s\n' "$output"
+  grep -Eiq 'logged in|authenticated' <<<"$output"
+}
+
+require_auth() {
+  if ! auth_check >/dev/null; then
+    die "Codex is not logged in. Run 'codex-remote login' (interactive) or 'codex login' before setup."
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage: codex-remote <command> [options]
+
+Commands:
+  setup             Bootstrap and start the managed remote-control daemon
+  status            Show daemon version, socket, and process status
+  pair              Print a short-lived manual pairing code
+  login             Start Codex's interactive first-use login flow
+  start             Start/connect to remote control
+  stop              Stop the managed daemon
+  restart           Restart the managed daemon
+  enable            Enable remote control for future daemon starts
+  disable           Disable remote control for future daemon starts
+  doctor            Check prerequisites and provide recovery guidance
+  version           Print this CLI version
+  help              Show this help
+
+Options:
+  --json            Pass machine-readable output through where supported
+
+Environment:
+  CODEX_BIN         Codex executable (default: codex on PATH)
+  CODEX_HOME        Codex home directory (default: ~/.codex)
+EOF
+}
+
+status() {
+  local json=false
+  [[ "${1:-}" == "--json" ]] && json=true
+  need_codex
+  if "$json"; then
+    run_codex app-server daemon version
+    return
+  fi
+
+  say "Codex remote-control status"
+  say "  Codex:       $CODEX_BIN_PATH"
+  say "  Codex home:  $CODEX_HOME_DIR"
+  say "  Control dir: $CONTROL_DIR"
+  say "  Socket:      $CONTROL_SOCKET"
+  if [[ -S "$CONTROL_SOCKET" ]]; then say "  Socket file: present"; else say "  Socket file: missing"; fi
+  say "  Daemon:"
+  run_codex app-server daemon version || say "    unavailable"
+  say "  Processes:"
+  pgrep -af 'codex app-server' 2>/dev/null || say "    none found"
+}
+
+setup() {
+  need_codex
+  require_auth
+  say "Bootstrapping managed Codex app-server with remote control enabled..."
+  run_codex app-server daemon bootstrap --remote-control
+  say "Starting remote control..."
+  run_codex remote-control start --json
+  say "Setup complete. Run 'codex-remote pair' to pair a client."
+}
+
+pair() {
+  local json=false
+  [[ "${1:-}" == "--json" ]] && json=true
+  need_codex
+  if "$json"; then
+    run_codex remote-control pair --json
+  else
+    local output
+    output="$(run_codex remote-control pair --json)"
+    if command -v jq >/dev/null 2>&1; then
+      jq -r '"Manual pairing code: " + (.manualPairingCode // "unavailable") + "\nEnvironment: " + (.environmentId // "unknown") + "\nExpires: " + ((.expiresAt // 0) | tostring)' <<<"$output"
+    else
+      say "$output"
+      say "Install jq for a concise pairing-code display, or use: codex-remote pair --json"
+    fi
+  fi
+}
+
+daemon_command() {
+  local command="$1"
+  shift
+  case "$command" in
+    start) run_codex remote-control start --json "$@" ;;
+    stop) run_codex remote-control stop "$@" ;;
+    restart) run_codex app-server daemon restart "$@" ;;
+    enable) run_codex app-server daemon enable-remote-control "$@" ;;
+    disable) run_codex app-server daemon disable-remote-control "$@" ;;
+    *) die "unknown daemon command: $command" ;;
+  esac
+}
+
+doctor() {
+  local failed=0
+  say "codex-remote doctor"
+  if [[ -n "$CODEX_BIN_PATH" && -x "$CODEX_BIN_PATH" ]]; then
+    say "  [ok] Codex executable: $CODEX_BIN_PATH"
+    run_codex --version || failed=1
+    if auth_check >/dev/null; then say "  [ok] Codex authentication"; else say "  [!!] Codex authentication missing: run 'codex-remote login'"; failed=1; fi
+  else
+    say "  [!!] Codex executable not found"
+    failed=1
+  fi
+  if [[ -d "$CONTROL_DIR" ]]; then say "  [ok] Control directory: $CONTROL_DIR"; else say "  [!!] Control directory missing: $CONTROL_DIR"; failed=1; fi
+  if [[ -S "$CONTROL_SOCKET" ]]; then say "  [ok] Control socket exists: $CONTROL_SOCKET"; else say "  [!!] Control socket missing: run 'codex-remote setup'"; failed=1; fi
+  if [[ "$failed" -eq 0 ]]; then
+    say "  [ok] Managed daemon report:"
+    run_codex app-server daemon version || failed=1
+  fi
+  if [[ "$failed" -ne 0 ]]; then
+    say "Recovery: install Codex, then run 'codex-remote setup'."
+  fi
+  return "$failed"
+}
+
+main() {
+  local command="${1:-help}"
+  shift || true
+  case "$command" in
+    setup) setup "$@" ;;
+    status) status "$@" ;;
+    pair) pair "$@" ;;
+    login) need_codex; exec "$CODEX_BIN_PATH" login --device-auth "$@" ;;
+    start|stop|restart|enable|disable) daemon_command "$command" "$@" ;;
+    doctor) doctor "$@" ;;
+    version) say "$VERSION" ;;
+    help|-h|--help) usage ;;
+    *) die "unknown command '$command'; run 'codex-remote help'" ;;
+  esac
+}
+
+main "$@"
